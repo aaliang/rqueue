@@ -1,28 +1,31 @@
 # rqueue
 
-An experimental, single-node TCP pub/sub broker in Rust. Publications go to every currently subscribed connection, including the publisher if subscribed. No storage, replay, delivery acknowledgments, or competing consumers.
+rqueue is a small, experimental TCP publish/subscribe broker written in Rust. It runs on one node and forwards each publication to every connection subscribed to its topic, including the publisher if subscribed. The focus is high throughput and low allocation overhead while keeping the original binary wire format.
 
-## Run
+Delivery is live only: no storage, replay, delivery acknowledgments, or competing consumers.
 
-With a current stable Rust toolchain:
+## Quick start
+
+With a current stable Rust toolchain, from the repository root:
 
 ```sh
-cargo test --locked --all-targets
 cargo build --locked --release --bins
 ./target/release/server
 # In another terminal, subscribe, publish, and verify the echo:
 ./target/release/client
 ```
 
-The server defaults to `127.0.0.1:6567`. Use `--host`, `--port` and `--threads` to change the bind address, port and Tokio worker count. The demo and benchmark use the default address. Unlike the original server, this binds to loopback by default. There is no authentication, encryption, connection limit, idle timeout or subscription quota. Keep it on a trusted network.
+The server binds to `127.0.0.1:6567` by default. Use `--host` and `--port` to change the bind address, `--threads N` to set the Tokio worker count, or `--current-thread` to run routing and socket I/O on one thread. The demo client uses the default address. Run `cargo test --locked --all-targets` to check the build and tests.
 
-## Delivery and overload
+**Keep it on loopback or a trusted private network.** There is no authentication, TLS, connection limit, idle timeout, or subscription quota.
 
-Each connection has one reader and one writer. One broker task processes commands in order per connection, with no promised ordering between publishers beyond the order the broker receives them. Subscribers see matching publications in broker order. A subscribe followed by a publish on the same connection needs no sleep. Across connections, wait for a visible synchronization message if subscription readiness matters.
+## Routing and backpressure
 
-The broker input queue holds 4,096 commands. A full queue slows readers. Each outbound queue holds 1,024 frames. If a subscriber's queue fills, the broker disconnects it rather than holding up other subscribers. Connection termination (including read EOF) discards pending output and clears subscriptions. These are queue limits, not a global memory bound.
+One broker task owns the subscription table. It handles commands in order per connection, and subscribers see matching publications in broker order. A subscribe followed by a publish on the same connection needs no sleep. Across connections, wait for a visible synchronization message if subscription readiness matters.
 
-Publication routing looks up a borrowed topic slice and shares the original `Bytes` frame across subscribers. This avoids copying the payload per subscriber, not all allocations or kernel copies.
+The broker input queue holds 4,096 commands. A full queue slows readers. Each subscriber's outbound queue holds 1,024 frames. When the broker tries to enqueue to a full outbox, it disconnects that subscriber rather than stalling others. Connection termination (including read EOF) discards pending output and clears subscriptions. These limits bound queues, not total process memory.
+
+Routing looks up topics without allocating a key and shares the encoded `Bytes` frame across subscribers without copying its payload. Subscriber writers use vectored I/O for up to 32 ready frames at a time. On `main`, each decoder can also keep up to two spare receive buffers (up to 32 KiB each) to reuse once outstanding frames release them. This reduces allocation pressure but does not make delivery allocation-free.
 
 ## Original binary protocol
 
@@ -56,16 +59,18 @@ Embedded allocation counts include the broker, Tokio, and driver in the same pro
 
 ## Fan-out and runtime comparisons
 
+The `fanout` tool and `--current-thread` mode are on `main` and are not in the `v0.2.0` tag. Build from `main` to reproduce this comparison:
+
 ```sh
-cargo build --release --locked --bin server --examples
+cargo build --locked --release --bin server --example fanout --example profile
 ./target/release/server --current-thread
 # In another terminal:
 ./target/release/examples/fanout --subscribers 1000 --size 64 --count 1000
 ```
 
-Compare `--current-thread` (routing and I/O on the same thread), `--threads 1` (one worker plus the routing thread) and the default pool. No runtime flag changes the protocol. Each active decoder can cache up to two spare receive buffers, each at most 32 KiB, trading retained memory for fewer allocations. Buffers still referenced by deliveries are not overwritten.
+`fanout` verifies readiness before timing, then checks topic, payload length, and sequence on every subscriber. Every `--window` publications (default 250), the publisher waits for the slowest reader. One publication to 1,000 subscribers counts as 1,000 deliveries. Check file descriptor limits on both processes; repeated high-connection tests can exhaust local ephemeral ports.
 
-`fanout` waits for a private echo per connection before timing. It checks topic, payload length and sequence on each subscriber. Every `--window` publications (default 250), the publisher waits for the slowest reader. The reported delivery rate counts all copies, not just publications. Compare equal delivery totals by setting `--count` to 100000, 10000 and 1000 for 10, 100 and 1000 subscribers respectively. Check file descriptor limits on both processes; repeated high-connection tests can exhaust local ephemeral ports.
+In three macOS loopback runs with 1,000 subscribers, 64-byte payloads, and one million verified deliveries per run, median delivery rates were **0.26M/s** with the default worker pool, **5.00M/s** with `--threads 1`, and **7.48M/s** with `--current-thread`. The client and server ran on the same machine. This is a high-fan-out comparison, not a general runtime ranking: for one publisher and one subscriber, the default pool had higher throughput than current-thread in the unpaced 2,000-byte test.
 
 To drive independent topics, run concurrent `profile --addr 127.0.0.1:6567` processes with a different `--topic-id` integer per pair. Use wall time for the entire group to compute aggregate throughput. Separate servers with distinct ports are a comparison for partitioning, not an implementation of in-process sharding.
 
@@ -74,3 +79,11 @@ To drive independent topics, run concurrent `profile --addr 127.0.0.1:6567` proc
 With a fresh release server running, start `./target/release/sink`, wait for `Ready`, then run `./target/release/pusher` in another terminal. Run only one pair at a time.
 
 The sink checks the topic, length and sequence number of six million 2,000-byte messages. It measures from the first received message. Every 500 messages it publishes progress on `bench.progress` before the pusher sends the next batch. This is application-level pacing, not a broker acknowledgment. The result measures one local publisher/subscriber pair, not unpaced peak throughput or a like-for-like comparison to the 2016 benchmark.
+
+## Project status
+
+- [`v0.1.0`](https://github.com/aaliang/rqueue/tree/v0.1.0) preserves the original 2016 implementation.
+- [`v0.2.0`](https://github.com/aaliang/rqueue/tree/v0.2.0) is the Tokio rewrite with bounded queues, shared frames, and vectored writes.
+- `main` adds receive-buffer reuse, the opt-in single-threaded runtime, and fan-out benchmarks.
+
+Next: test subscriber-first routing, which queues consecutive publications together for each subscriber so writers have more frames ready per write. The prototype showed promise on macOS, but it is not in `main` or a release. Before merging, verify ordering, slow-subscriber behavior, and tail latency under mixed workloads, including on Linux.
