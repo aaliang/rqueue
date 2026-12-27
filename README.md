@@ -54,6 +54,21 @@ Latency runs from just before the publisher writes to completion of the subscrib
 
 Embedded allocation counts include the broker, Tokio, and driver in the same process. Frame and sample buffers are allocated before timing; startup/teardown activity can still contribute. Allocated bytes are cumulative, not peak memory. `--addr` keeps allocator instrumentation out of the broker and omits allocation results.
 
+## Fan-out and runtime comparisons
+
+```sh
+cargo build --release --locked --bin server --examples
+./target/release/server --current-thread
+# In another terminal:
+./target/release/examples/fanout --subscribers 1000 --size 64 --count 1000
+```
+
+Compare `--current-thread` (routing and I/O on the same thread), `--threads 1` (one worker plus the routing thread) and the default pool. No runtime flag changes the protocol. Each active decoder can cache up to two spare receive buffers, each at most 32 KiB, trading retained memory for fewer allocations. Buffers still referenced by deliveries are not overwritten.
+
+`fanout` waits for a private echo per connection before timing. It checks topic, payload length and sequence on each subscriber. Every `--window` publications (default 250), the publisher waits for the slowest reader. The reported delivery rate counts all copies, not just publications. Compare equal delivery totals by setting `--count` to 100000, 10000 and 1000 for 10, 100 and 1000 subscribers respectively. Check file descriptor limits on both processes; repeated high-connection tests can exhaust local ephemeral ports.
+
+To drive independent topics, run concurrent `profile --addr 127.0.0.1:6567` processes with a different `--topic-id` integer per pair. Use wall time for the entire group to compute aggregate throughput. Separate servers with distinct ports are a comparison for partitioning, not an implementation of in-process sharding.
+
 ## Local throughput check
 
 With a fresh release server running, start `./target/release/sink`, wait for `Ready`, then run `./target/release/pusher` in another terminal. Run only one pair at a time.
