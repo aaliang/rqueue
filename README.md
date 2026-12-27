@@ -4,6 +4,8 @@ rqueue is a small, experimental TCP publish/subscribe broker written in Rust. It
 
 Delivery is live only: no storage, replay, delivery acknowledgments, or competing consumers.
 
+[Architecture](ARCHITECTURE.md) · [Benchmarks and experiments](BENCHMARKS.md) · [Roadmap](ROADMAP.md)
+
 ## Quick start
 
 With a current stable Rust toolchain, from the repository root:
@@ -86,4 +88,4 @@ The sink checks the topic, length and sequence number of six million 2,000-byte 
 - [`v0.2.0`](https://github.com/aaliang/rqueue/tree/v0.2.0) is the Tokio rewrite with bounded queues, shared frames, and vectored writes.
 - `main` adds receive-buffer reuse, the opt-in single-threaded runtime, and fan-out benchmarks.
 
-Next: test subscriber-first routing, which queues consecutive publications together for each subscriber so writers have more frames ready per write. The prototype showed promise on macOS, but it is not in `main` or a release. Before merging, verify ordering, slow-subscriber behavior, and tail latency under mixed workloads, including on Linux.
+Two experiments remain separate from `main` and all releases: [subscriber-first TCP routing](https://github.com/aaliang/rqueue/tree/569a50ae9efb25e6f4a869d823b23e4a0f0274db) and [direct TCP, UDP and multicast benchmarks](https://github.com/aaliang/rqueue/tree/9edfed42bac25067d356e806818b4b7a1c5d74ec). The broker is still TCP-only.
