@@ -4,6 +4,24 @@ use tokio::io::AsyncReadExt;
 use tokio::time::{Duration, timeout};
 
 #[tokio::test]
+async fn short_writes_preserve_every_byte_across_frames() {
+    let frames = [
+        Bytes::from_static(b"abc"),
+        Bytes::from_static(b"defgh"),
+        Bytes::from_static(b"ij"),
+    ];
+    let (mut tx, mut rx) = tokio::io::duplex(4);
+    let mut result = Vec::new();
+    let send = async {
+        write_batch(&mut tx, &frames).await.unwrap();
+        tx.shutdown().await.unwrap();
+    };
+    let ((), received) = tokio::join!(send, rx.read_to_end(&mut result));
+    assert_eq!(received.unwrap(), 10);
+    assert_eq!(result, b"abcdefghij");
+}
+
+#[tokio::test]
 async fn full_outbox_disconnects_only_slow_client() {
     let mut broker = Broker::default();
     let mut receivers = Vec::new();

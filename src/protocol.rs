@@ -95,7 +95,9 @@ impl Decoder {
                 }
             }
             if self.0.capacity() == self.0.len() {
-                self.0.reserve(8192);
+                // Grow only when a frame straddles buffers, not for every idle connection.
+                self.0
+                    .reserve(if self.0.is_empty() { 8192 } else { 32 * 1024 });
             }
             if input.read_buf(&mut self.0).await? == 0 {
                 return if self.0.is_empty() {

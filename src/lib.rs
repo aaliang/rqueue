@@ -8,7 +8,7 @@ use bytes::Bytes;
 use protocol::{Command, Decoder};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
@@ -94,6 +94,27 @@ impl Broker {
 // Queue EOF behind the client's last publication, even when the peer closes immediately.
 type Event = (Id, Option<Command>);
 
+const BATCH: usize = 32;
+
+async fn write_batch(writer: &mut (impl AsyncWrite + Unpin), frames: &[Bytes]) -> io::Result<()> {
+    if let [frame] = frames {
+        return writer.write_all(frame).await;
+    }
+    let mut slices = [io::IoSlice::new(&[]); BATCH];
+    for (slice, frame) in slices.iter_mut().zip(frames) {
+        *slice = io::IoSlice::new(frame);
+    }
+    let mut pending = &mut slices[..frames.len()];
+    while !pending.is_empty() {
+        let n = writer.write_vectored(pending).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        io::IoSlice::advance_slices(&mut pending, n);
+    }
+    Ok(())
+}
+
 async fn connection(
     id: Id,
     mut socket: TcpStream,
@@ -110,10 +131,12 @@ async fn connection(
         }
     };
     let write = async {
-        while let Some(frame) = outbox.recv().await {
-            if writer.write_all(&frame).await.is_err() {
+        let mut frames = Vec::new();
+        while outbox.recv_many(&mut frames, BATCH).await != 0 {
+            if write_batch(&mut writer, &frames).await.is_err() {
                 break;
             }
+            frames.clear();
         }
     };
     tokio::select! { _ = read => (), _ = write => () }
