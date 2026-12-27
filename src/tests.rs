@@ -21,35 +21,118 @@ async fn short_writes_preserve_every_byte_across_frames() {
     assert_eq!(result, b"abcdefghij");
 }
 
+fn add_client(
+    broker: &mut Broker,
+    id: Id,
+    capacity: usize,
+    topics: &[&[u8]],
+) -> mpsc::Receiver<Bytes> {
+    let (outbox, inbox) = mpsc::channel(capacity);
+    let task = tokio::spawn(std::future::pending::<()>()).abort_handle();
+    broker.clients.insert(
+        id,
+        Client {
+            topics: HashSet::new(),
+            outbox,
+            task,
+        },
+    );
+    broker.handle_ready(
+        topics
+            .iter()
+            .map(|topic| (id, Some(Frame::subscribe(topic).unwrap().command()))),
+        &mut Vec::new(),
+    );
+    inbox
+}
+
+fn publish(id: Id, topic: &[u8], value: u8) -> Event {
+    (id, Some(Frame::notify(topic, &[value]).unwrap().command()))
+}
+
+fn assert_delivery(inbox: &mut mpsc::Receiver<Bytes>, topic: &[u8], value: u8) {
+    let expected = Frame::notify(topic, &[value]).unwrap();
+    assert_eq!(&inbox.try_recv().unwrap(), expected.bytes());
+}
+
 #[tokio::test]
-async fn full_outbox_disconnects_only_slow_client() {
+async fn a_group_disconnects_only_the_full_subscriber() {
     let mut broker = Broker::default();
-    let mut receivers = Vec::new();
-    for id in 0..2 {
-        let (outbox, inbox) = mpsc::channel(1);
-        let task = tokio::spawn(std::future::pending::<()>()).abort_handle();
-        broker.clients.insert(
-            id,
-            Client {
-                topics: HashSet::new(),
-                outbox,
-                task,
-            },
-        );
-        receivers.push(inbox);
-        for topic in [b"a", b"b"] {
-            broker.handle(id, Frame::subscribe(topic).unwrap().command());
-        }
-    }
+    let mut slow = add_client(&mut broker, 0, 1, &[b"a", b"b"]);
+    let mut fast = add_client(&mut broker, 1, 3, &[b"a", b"b"]);
+    let _publisher = add_client(&mut broker, 2, 1, &[]);
+    broker.handle_ready(
+        [1, 2, 3].map(|value| publish(2, b"a", value)),
+        &mut Vec::new(),
+    );
     for value in [1, 2, 3] {
-        let frame = Frame::notify(b"a", &[value]).unwrap();
-        let expected = frame.bytes().clone();
-        broker.handle(1, frame.command());
-        assert_eq!(receivers[1].try_recv().unwrap(), expected);
+        assert_delivery(&mut fast, b"a", value);
     }
+    assert_delivery(&mut slow, b"a", 1);
+    assert_eq!(
+        slow.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
     assert!(!broker.clients.contains_key(&0));
     assert!(broker.topics.values().all(|ids| ids == &HashSet::from([1])));
     broker.disconnect(1);
+    assert!(broker.topics.is_empty());
+}
+
+#[tokio::test]
+async fn full_self_subscription_cancels_later_publications_from_that_sender() {
+    let mut broker = Broker::default();
+    let _publisher = add_client(&mut broker, 0, 1, &[b"a"]);
+    let mut subscriber = add_client(&mut broker, 1, 3, &[b"a"]);
+    broker.handle_ready(
+        [1, 2, 3].map(|value| publish(0, b"a", value)),
+        &mut Vec::new(),
+    );
+    assert!(!broker.clients.contains_key(&0));
+    for value in [1, 2] {
+        assert_delivery(&mut subscriber, b"a", value);
+    }
+    assert_eq!(subscriber.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn ready_events_preserve_order_across_publishers_topics_and_control_commands() {
+    let mut broker = Broker::default();
+    let _first = add_client(&mut broker, 0, 1, &[]);
+    let _second = add_client(&mut broker, 1, 1, &[]);
+    let mut subscriber = add_client(&mut broker, 2, 16, &[]);
+    let subscribe = |topic: &[u8]| (2, Some(Frame::subscribe(topic).unwrap().command()));
+    broker.handle_ready(
+        [
+            subscribe(b"a"),
+            publish(0, b"a", 1),
+            publish(0, b"a", 2),
+            publish(0, b"b", 3),
+            subscribe(b"b"),
+            publish(0, b"b", 4),
+            publish(1, b"a", 5),
+            publish(0, b"a", 6),
+            (2, Some(Command::Remove(Bytes::from_static(b"a")))),
+            publish(0, b"a", 7),
+            (0, None),
+            publish(0, b"b", 8),
+            publish(1, b"b", 9),
+            (2, Some(Command::Deregister)),
+            publish(1, b"b", 10),
+        ],
+        &mut Vec::new(),
+    );
+    for (topic, value) in [
+        (b"a", 1),
+        (b"a", 2),
+        (b"b", 4),
+        (b"a", 5),
+        (b"a", 6),
+        (b"b", 9),
+    ] {
+        assert_delivery(&mut subscriber, topic, value);
+    }
+    assert_eq!(subscriber.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert!(broker.topics.is_empty());
 }
 
