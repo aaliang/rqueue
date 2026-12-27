@@ -40,7 +40,38 @@ TCP frames consist of a two-byte big-endian unsigned payload length, a one-byte 
 
 Invalid types or lengths close the connection. The server sends no control replies. The Rust API has changed; compatibility targets the documented wire format, not the old crate API. Historical clients: [Go](https://github.com/aaliang/rqueue-go), [Python](https://github.com/aaliang/rqueue-python), [Node.js](https://github.com/aaliang/rqueue-nodejs).
 
+## UDP fan-out experiment
+
+`examples/multicast.rs` compares direct UDP unicast and IPv4 multicast on loopback. It does **not** change the TCP broker. The sender uses `127.0.0.1` and, for multicast, group `239.192.0.1` with an ephemeral port and TTL 0. Each subscriber owns a socket and must receive a probe before timing starts. The host must support multicast on loopback and allow enough open files for all sockets.
+
+```sh
+cargo build --locked --release --example multicast --example fanout --bin server
+for mode in unicast multicast; do
+  ./target/release/examples/multicast --transport "$mode" \
+    --subscribers 1000 --count 1000 --size 64 --window 32
+done
+# TCP reference: start ./target/release/server in another terminal first.
+./target/release/examples/fanout --subscribers 1000 --count 1000 --size 64 --window 32
+```
+
+- UDP sends the same notification format to each endpoint. `--size` is content bytes (16–2,040), including the sequence and timestamp. Multicast sends once per publication, not once per subscriber. A single polling thread reads all UDP sockets. TCP goes through the broker and uses Tokio readers, so the rates compare complete setups, not just protocols.
+- Every `--window` publications, the sender waits for all unique deliveries in that window or `--timeout-ms` (default 100 ms), then continues without retransmission. This is benchmark pacing, not a multicast guarantee. Use `--window 0` to remove it. The receiver stops after an idle 100 ms poll following sender completion. `lost` counts missing subscriber/sequence pairs at that point. A timeout alone doesn't imply permanent loss.
+- Rates exclude the final idle drain and count unique deliveries only. Latency runs from before the first send of each publication through receipt on each socket. Only received copies contribute percentiles. Sample storage costs eight bytes per expected delivery, allocated before timing. Allocation counters cover both threads, not kernel memory. Thread CPU excludes work performed elsewhere by the OS.
+
+In three-run macOS ARM64 loopback medians with the settings above, UDP unicast delivered 314k/s and multicast 1.07M/s, with p99 latency of 3.46 ms and 32.80 ms respectively. Neither lost deliveries in these paced runs. In a separate multicast window sweep, `--window 8` delivered 947k/s at 8.92 ms p99 with no observed loss, while unpaced runs missed 34–66% of expected deliveries. These are local benchmark results, not a measure of physical network replication.
+
 ## Delivery latency and allocation profiling
+
+On `perf/transports`, `profile` can compare direct loopback TCP and UDP with the embedded TCP broker. This is a benchmark option, not UDP support in the server. Direct modes bypass the broker and use the same notification frames (eight header/topic bytes in addition to `--size`).
+
+```sh
+cargo build --locked --release --example profile
+for mode in tcp udp rqueue; do
+  ./target/release/examples/profile --transport "$mode" --size 64 --count 100000 --window 500
+done
+```
+
+UDP sends one frame per datagram. The driver counts unique sequences, duplicates, missing sequences and out-of-order arrivals (new sequences below the highest seen). A window ends when its final sequence arrives or the sender times out after 10 ms; `--window 0` disables that wait. The receiver drains until a 100 ms read timeout after sending finishes. Throughput counts unique deliveries through the later of the final send or receive, excluding the idle drain. Latency percentiles include only delivered messages. Allocation ratios divide by attempted messages and exclude kernel memory. Use `--addr` only with `rqueue` (the default).
 
 ```sh
 cargo build --locked --release --bin server --example profile

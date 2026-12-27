@@ -15,4 +15,7 @@ name = "server"
 path = "src/main.rs"
 
 [dev-dependencies]
+cpu-time = "1"
+mio = { version = "1", default-features = false, features = ["net", "os-poll"] }
+socket2 = { version = "0.6", features = ["all"] }
 stats_alloc = "0.1.10"
