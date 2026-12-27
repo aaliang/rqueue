@@ -70,6 +70,8 @@ cargo build --locked --release --bin server --example fanout --example profile
 
 `fanout` verifies readiness before timing, then checks topic, payload length, and sequence on every subscriber. Every `--window` publications (default 250), the publisher waits for the slowest reader. One publication to 1,000 subscribers counts as 1,000 deliveries. Check file descriptor limits on both processes; repeated high-connection tests can exhaust local ephemeral ports.
 
+Pass `--latency` to report p50, p99, and p99.9 for each publication's first delivery, last delivery, and spread (last minus first). Latency runs from just before the client sends to when a reader finishes decoding the frame, so it includes client scheduling and queueing, not just broker time. Use `--window 1` for one publication in flight. Timestamp storage costs about eight bytes per verified delivery; compare runs with the same latency setting.
+
 In three macOS loopback runs with 1,000 subscribers, 64-byte payloads, and one million verified deliveries per run, median delivery rates were **0.26M/s** with the default worker pool, **5.00M/s** with `--threads 1`, and **7.48M/s** with `--current-thread`. The client and server ran on the same machine. This is a high-fan-out comparison, not a general runtime ranking: for one publisher and one subscriber, the default pool had higher throughput than current-thread in the unpaced 2,000-byte test.
 
 To drive independent topics, run concurrent `profile --addr 127.0.0.1:6567` processes with a different `--topic-id` integer per pair. Use wall time for the entire group to compute aggregate throughput. Separate servers with distinct ports are a comparison for partitioning, not an implementation of in-process sharding.
@@ -86,4 +88,4 @@ The sink checks the topic, length and sequence number of six million 2,000-byte 
 - [`v0.2.0`](https://github.com/aaliang/rqueue/tree/v0.2.0) is the Tokio rewrite with bounded queues, shared frames, and vectored writes.
 - `main` adds receive-buffer reuse, the opt-in single-threaded runtime, and fan-out benchmarks.
 
-Next: test subscriber-first routing, which queues consecutive publications together for each subscriber so writers have more frames ready per write. The prototype showed promise on macOS, but it is not in `main` or a release. Before merging, verify ordering, slow-subscriber behavior, and tail latency under mixed workloads, including on Linux.
+See [Phase 1 benchmark results](BENCHMARKS.md) for subscriber-first routing measurements, including macOS and Linux VM fan-out latency, writer batch sizes, and slow-subscriber isolation.
