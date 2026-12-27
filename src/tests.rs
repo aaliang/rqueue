@@ -54,6 +54,30 @@ async fn full_outbox_disconnects_only_slow_client() {
 }
 
 #[tokio::test]
+async fn decoder_preserves_in_flight_frames_across_refills() {
+    let mut wire = Vec::new();
+    for i in 0..240u8 {
+        wire.extend_from_slice(Frame::notify(b"a", &[i; 2000]).unwrap().bytes());
+    }
+    let mut input = wire.as_slice();
+    let mut decoder = Decoder::default();
+    let mut pinned = Vec::new();
+    for i in 0..240u8 {
+        let frame = decoder.read(&mut input).await.unwrap().unwrap();
+        assert_eq!(frame.notification().unwrap().1, &[i; 2000]);
+        if i < 60 && i % 4 == 0 {
+            pinned.push((i, frame));
+        }
+        if i == 120 {
+            for (seq, frame) in pinned.drain(..) {
+                assert_eq!(frame.notification().unwrap().1, &[seq; 2000]);
+            }
+        }
+    }
+    assert!(decoder.read(&mut input).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn frame_boundaries() {
     let max = Frame::notify(&[0; 255], &[1; 1792]).unwrap();
     let mut decoder = Decoder::default();

@@ -10,11 +10,18 @@ struct Options {
     port: u16,
     #[arg(short, long)]
     threads: Option<NonZeroUsize>,
+    /// Run routing and socket tasks on the same thread, without a worker pool.
+    #[arg(long, conflicts_with = "threads")]
+    current_thread: bool,
 }
 
 fn main() -> io::Result<()> {
     let options = Options::parse();
-    let mut runtime = Builder::new_multi_thread();
+    let mut runtime = if options.current_thread {
+        Builder::new_current_thread()
+    } else {
+        Builder::new_multi_thread()
+    };
     if let Some(n) = options.threads {
         runtime.worker_threads(n.get());
     }

@@ -66,18 +66,49 @@ pub(crate) enum Command {
     Publish(Frame),
 }
 
-#[derive(Default)]
-pub struct Decoder(BytesMut);
+pub struct Decoder {
+    buf: BytesMut,
+    spares: Vec<BytesMut>,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(8192),
+            spares: Default::default(),
+        }
+    }
+}
 
 impl Decoder {
+    fn refill(&mut self) {
+        // Published frames can still reference the current allocation. Reuse only
+        // uniquely owned storage, keeping at most two spares per connection.
+        if self.buf.try_reclaim(4096) {
+            return;
+        }
+        let mut next = if let Some(i) = self.spares.iter_mut().position(|b| b.try_reclaim(8192)) {
+            self.spares.swap_remove(i)
+        } else {
+            BytesMut::with_capacity(32 * 1024)
+        };
+        next.extend_from_slice(&self.buf);
+        self.buf.clear();
+        if self.spares.len() < 2 {
+            self.spares.push(std::mem::replace(&mut self.buf, next));
+        } else {
+            self.buf = next;
+        }
+    }
+
     pub async fn read(
         &mut self,
         input: &mut (impl AsyncRead + Unpin),
     ) -> io::Result<Option<Frame>> {
         loop {
-            if self.0.len() >= HEADER {
-                let size = u16::from_be_bytes([self.0[0], self.0[1]]) as usize;
-                let valid = match self.0[2] {
+            if self.buf.len() >= HEADER {
+                let size = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+                let valid = match self.buf[2] {
                     SUBSCRIBE | REMOVE => size <= 255,
                     DEREGISTER => size == 0,
                     NOTIFICATION => (1..=MAX_PAYLOAD).contains(&size),
@@ -87,20 +118,18 @@ impl Decoder {
                     return Err(ErrorKind::InvalidData.into());
                 }
                 let end = HEADER + size;
-                if self.0.len() >= end {
-                    if self.0[2] == NOTIFICATION && self.0[3] as usize >= size {
+                if self.buf.len() >= end {
+                    if self.buf[2] == NOTIFICATION && self.buf[3] as usize >= size {
                         return Err(ErrorKind::InvalidData.into());
                     }
-                    return Ok(Some(Frame(self.0.split_to(end).freeze())));
+                    return Ok(Some(Frame(self.buf.split_to(end).freeze())));
                 }
             }
-            if self.0.capacity() == self.0.len() {
-                // Grow only when a frame straddles buffers, not for every idle connection.
-                self.0
-                    .reserve(if self.0.is_empty() { 8192 } else { 32 * 1024 });
+            if self.buf.capacity() == self.buf.len() {
+                self.refill();
             }
-            if input.read_buf(&mut self.0).await? == 0 {
-                return if self.0.is_empty() {
+            if input.read_buf(&mut self.buf).await? == 0 {
+                return if self.buf.is_empty() {
                     Ok(None)
                 } else {
                     Err(ErrorKind::UnexpectedEof.into())

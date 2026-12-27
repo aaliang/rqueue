@@ -27,9 +27,11 @@ struct Args {
     /// Run against an external server instead of measuring in-process allocations.
     #[arg(long)]
     addr: Option<std::net::SocketAddr>,
+    /// Give concurrent benchmark pairs independent four-byte topics.
+    #[arg(long)]
+    topic_id: Option<u32>,
 }
 
-const TOPIC: &[u8] = b"perf";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> io::Result<()> {
@@ -50,8 +52,9 @@ fn main() -> io::Result<()> {
     };
     let mut subscriber = TcpStream::connect(address)?;
     subscriber.set_read_timeout(Some(TIMEOUT))?;
-    subscriber.write_all(Frame::subscribe(TOPIC)?.bytes())?;
-    let probe = Frame::notify(TOPIC, b"ready")?;
+    let topic = args.topic_id.map_or(*b"perf", u32::to_be_bytes);
+    subscriber.write_all(Frame::subscribe(&topic)?.bytes())?;
+    let probe = Frame::notify(&topic, b"ready")?;
     subscriber.write_all(probe.bytes())?;
     let mut echo = vec![0; probe.bytes().len()];
     subscriber.read_exact(&mut echo)?;
@@ -60,7 +63,7 @@ fn main() -> io::Result<()> {
     let mut publisher = TcpStream::connect(address)?;
     publisher.set_nodelay(true)?;
     publisher.set_write_timeout(Some(TIMEOUT))?;
-    let mut packet = Frame::notify(TOPIC, &vec![1; args.size])?.bytes().to_vec();
+    let mut packet = Frame::notify(&topic, &vec![1; args.size])?.bytes().to_vec();
     let mut received = vec![0; packet.len()];
     let mut latency = Vec::with_capacity(count);
     let (progress, wait) = mpsc::sync_channel(1);
@@ -90,7 +93,8 @@ fn main() -> io::Result<()> {
             u16::from_be_bytes(received[..2].try_into().unwrap()) as usize,
             received.len() - 3
         );
-        assert_eq!(&received[2..8], b"\x07\x04perf");
+        assert_eq!(&received[2..4], &[7, 4]);
+        assert_eq!(received[4..8], topic);
         assert_eq!(
             u64::from_be_bytes(received[8..16].try_into().unwrap()),
             i as u64
