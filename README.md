@@ -1,102 +1,44 @@
 # rqueue
-Experimental central messaging server designed for high throughput.
 
-### TCP protocol
-- Each message is prefixed by three bytes, called the `preamble`.
-- The first two bytes bytes `message[0:2]` when concatenated together forms a 16-bit big-endian unsigned integer that represents the number of bytes `payload_length` that follow the `preamble`.
-- The next byte `message[2]` signifies the type of the message `message_type`. As this considered part of the preamble, it is excluded when accounting for `payload_length` Some relevant values are listed below.
-- The next `payload_length` bytes after the `preamble` comprise the `payload`
+An experimental, single-node TCP pub/sub broker in Rust. Publications go to every currently subscribed connection, including the publisher if subscribed. No storage, replay, delivery acknowledgments, or competing consumers.
 
-```
-SUBSCRIBE     = 1    # subscribes a client to a topic
-REMOVE        = 2    # removes client intent on topic
-DEREGISTER    = 5    # purges all subscriptions for a client
-NOTIFICATION  = 7    # message pertaining to topic
-```
+## Run
 
-####`NOTIFICATION` & `PUBLISH`
+With a current stable Rust toolchain:
 
-`Client |> Server`
-Clients send a notification message when they have something to announce.
-
-`Server |> Client`
-When a notification message is received by the server, the same notification is sent to each client that has previously sent a `SUBSCRIBE`.
-
-
-|`NOTIFICATION`| payload_length | message_type| topic_len | topic | content
-|---           |---          |---          | ---       | ---   | --- 
-**`LENGTH`**   |  2          | 1           | 1         |  T    |  C
-**`VAL`**      | T + C + 1   | 7           |           |       |
-
-`topic_len` is the length, in bytes of the topic. The topic is capped at 8-bits. Everything after the topic (up to the `payload_len` offset) is assumed to be the content.
-
-
-####`SUBSCRIBE`
-
-`Client |> SERVER`
-Registers interest in a topic
-
-|`SUBSCRIBE`   | payload_length | message_type| topic
-|---           |---          |---          | ---
-**`LENGTH`**   |  2          | 1           | T
-**`VAL`**      | T           | 1           |
-
-####`REMOVE`
-`Client |> Server`
-Removes a subcription for this client
-
-|`REMOVE`      | payload_length | message_type  | topic
-|---           |---             |---            | ---
-**`LENGTH`**   |  2             | 1             |  T
-**`VAL`**      | T              | 2             |
-unimplemented for now
-
-####`DEREGISTER`
-`Client |> Server`
-Removes all subscriptions for this client.
-
-|`DEREGISTER`| payload_length | message_type
-|---         |---             |---
-**`LENGTH`** |  2             | 1
-**`VAL`**    |  00            | 5
-
-When a client is disconnected its subscriptions are automatically purged.
-
-Payloads are capped at 2KB, though you are encouraged to stay under to stay within the host OS's page size. Larger payloads will be supported in form of multi-part messages.
-
-
-### Usage
-#### executable:
-```.sh
-  ./server # default configuration listens on port 6567
-  ./server --port 5000 --threads 8
+```sh
+cargo test --locked --all-targets
+cargo build --locked --release --bins
+./target/release/server
+# In another terminal, subscribe, publish, and verify the echo:
+./target/release/client
 ```
 
-#### cargo:
-```.sh
-  cargo run --bin server
-  cargo run --release --bin server
-  cargo run --release --bin server -- --port 5000 --threads 8
-```
+The server defaults to `127.0.0.1:6567`. Use `--host`, `--port` and `--threads` to change the bind address, port and Tokio worker count. The demo and benchmark use the default address. Unlike the original server, this binds to loopback by default. There is no authentication, encryption, connection limit, idle timeout or subscription quota. Keep it on a trusted network.
 
+## Delivery and overload
 
+Each connection has one reader and one writer. One broker task processes commands in order per connection, with no promised ordering between publishers beyond the order the broker receives them. Subscribers see matching publications in broker order. A subscribe followed by a publish on the same connection needs no sleep. Across connections, wait for a visible synchronization message if subscription readiness matters.
 
-#### benchmarking
-```.sh
-  cargo run --bin server &  # then
-  cargo run --bin sink &    # then
-  cargo run --bin pusher
-```
-note: this is not a very good benchmark as it places a writer, consumer, and the server on the same box. Nor is the writer especially high throughput.
+The broker input queue holds 4,096 commands. A full queue slows readers. Each outbound queue holds 1,024 frames. If a subscriber's queue fills, the broker disconnects it rather than holding up other subscribers. Connection termination (including read EOF) discards pending output and clears subscriptions. These are queue limits, not a global memory bound.
 
-Compiled with optimizations and run on a 2.4GhZ i5 (Quad core) MBP, clients receive ~130,000 2Kb messages per second. This is significantly faster than comparable benchmarks against Redis, Kafka, RabbitMQ, ActiveMQ, and NSQ (though the feature sets are radically different). Compared to gnatsd this is slightly slower. Heap allocations are avoided altogether on notify however, the bottleneck lies in memmove which is needed to send parsed messages from the eventloop to worker threads over rust mpsc channels. One possible way to lower the overhead is to share stack memory between threads, avoiding copyies between threads however, this will need to rely heavily on unsafe Rust.
+Publication routing looks up a borrowed topic slice and shares the original `Bytes` frame across subscribers. This avoids copying the payload per subscriber, not all allocations or kernel copies.
 
-#### client bindings
-- [go-lang](https://github.com/aaliang/rqueue-go)
-- [python](https://github.com/aaliang/rqueue-python)
-- [nodejs](https://github.com/aaliang/rqueue-nodejs)
-- [erlang/elixir - in progress]
+## Original binary protocol
 
+TCP frames consist of a two-byte big-endian unsigned payload length, a one-byte type, then exactly that many payload bytes. Topics are arbitrary bytes up to 255 bytes. Payloads are limited to 2,048 bytes excluding the header. The old implementation counted the header against its buffer, so use at most 2,045 payload bytes when talking to an original server.
 
-#### misc
-certain guarantees will eventually be turned off/on that will radically effect server throughput
+| Type | Payload | Effect |
+|---|---|---|
+| 1 SUBSCRIBE | topic | Add one subscription; duplicates have no effect |
+| 2 REMOVE | topic | Remove one subscription |
+| 5 DEREGISTER | empty | Remove all subscriptions, keeping the connection open |
+| 7 NOTIFICATION | one-byte topic length, topic, content | Forward the complete frame unchanged to subscribers |
+
+Invalid types or lengths close the connection. The server sends no control replies. The Rust API has changed; compatibility targets the documented wire format, not the old crate API. Historical clients: [Go](https://github.com/aaliang/rqueue-go), [Python](https://github.com/aaliang/rqueue-python), [Node.js](https://github.com/aaliang/rqueue-nodejs).
+
+## Local throughput check
+
+With a fresh release server running, start `./target/release/sink`, wait for `Ready`, then run `./target/release/pusher` in another terminal. Run only one pair at a time.
+
+The sink checks the topic, length and sequence number of six million 2,000-byte messages. It measures from the first received message. Every 500 messages it publishes progress on `bench.progress` before the pusher sends the next batch. This is application-level pacing, not a broker acknowledgment. The result measures one local publisher/subscriber pair, not unpaced peak throughput or a like-for-like comparison to the 2016 benchmark.

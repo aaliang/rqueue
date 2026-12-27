@@ -1,131 +1,109 @@
-use mio::TryRead;
-use mio::tcp::TcpStream;
-use std::os::unix::io::{RawFd, AsRawFd};
-use std::net::SocketAddr;
-use std::mem;
-use std::io::Read;
+use bytes::{BufMut, Bytes, BytesMut};
+use std::io::{self, ErrorKind};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// fixed stack space for each message
-pub const MAX_STATIC_SZ   : usize = 2048;
+pub const MAX_PAYLOAD: usize = 2048;
+const HEADER: usize = 3;
+const SUBSCRIBE: u8 = 1;
+const REMOVE: u8 = 2;
+const DEREGISTER: u8 = 5;
+const NOTIFICATION: u8 = 7;
 
-/// a fixed {PREAMBLE_SZ} sized stream of bytes precedes every message
-pub const PREAMBLE_SZ     : usize = 3;
-pub const PREAMBLE_LEN_SZ : usize = 2;
+#[derive(Debug)]
+pub struct Frame(Bytes);
 
-// an enumeration on possible message types
-pub const SUBSCRIBE       : u8 = 1; // subscribes a client to a topic, broadcasts to other workers
-pub const REMOVE          : u8 = 2; // removes client intent on topic, broadcasts to other workers
-pub const SUBSCRIBE_ONCE  : u8 = 3; // same as SUBSCRIBE, but no broadcast
-pub const REMOVE_ONCE     : u8 = 4; // same as REMOVE, but no broadcast
-pub const DEREGISTER      : u8 = 5; // purges all subscriptions for a client, and broadcasts
-pub const DEREGISTER_ONCE : u8 = 6; // same as REGISTER, but no broadcast
-pub const NOTIFICATION    : u8 = 7; // message pertaining to topic sent from a client to the server,
-                                    // forwarded directly to interested clients 
+impl Frame {
+    pub fn subscribe(topic: &[u8]) -> io::Result<Self> {
+        Self::build(SUBSCRIBE, topic, &[])
+    }
 
+    pub fn notify(topic: &[u8], content: &[u8]) -> io::Result<Self> {
+        Self::build(NOTIFICATION, topic, content)
+    }
 
-/// RawMessage is raw in so far that we have the message in it's entirety
-/// we know the general type but we don't necessarily know what the contents in
-/// the payload is.
-pub struct RawMessage {
-    pub m_type: u8,
+    fn build(kind: u8, topic: &[u8], content: &[u8]) -> io::Result<Self> {
+        if topic.len() > 255 || content.len() > MAX_PAYLOAD {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let size = topic.len() + content.len() + usize::from(kind == NOTIFICATION);
+        if size > MAX_PAYLOAD {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut buf = BytesMut::with_capacity(HEADER + size);
+        buf.put_u16(size as u16);
+        buf.put_u8(kind);
+        if kind == NOTIFICATION {
+            buf.put_u8(topic.len() as u8);
+        }
+        buf.extend_from_slice(topic);
+        buf.extend_from_slice(content);
+        Ok(Self(buf.freeze()))
+    }
 
-    /// the length of the message, in bytes. Includes the preamble
-    pub length: usize,
+    pub fn bytes(&self) -> &Bytes {
+        &self.0
+    }
 
-    /// the byte representation of the message.
-    /// only the first {length} bytes truly represent the message
-    /// the rest are considered garbage and should not be used
-    pub bytes: [u8; MAX_STATIC_SZ],
-    pub raw_fd: RawFd,
-    pub socket_addr: SocketAddr
+    pub fn notification(&self) -> Option<(&[u8], &[u8])> {
+        (self.0[2] == NOTIFICATION).then(|| self.0[4..].split_at(self.0[3] as usize))
+    }
+
+    pub(crate) fn command(self) -> Command {
+        match self.0[2] {
+            SUBSCRIBE => Command::Subscribe(self.0.slice(HEADER..)),
+            REMOVE => Command::Remove(self.0.slice(HEADER..)),
+            DEREGISTER => Command::Deregister,
+            NOTIFICATION => Command::Publish(self),
+            _ => unreachable!(),
+        }
+    }
 }
 
-/// Gets a message from the socket
-pub fn get_message (socket: &mut TcpStream) -> Option<RawMessage> {
-    let mut message_raw: [u8; MAX_STATIC_SZ] = unsafe { mem::uninitialized() };
+pub(crate) enum Command {
+    Subscribe(Bytes),
+    Remove(Bytes),
+    Deregister,
+    Publish(Frame),
+}
 
-    let mut preamble_read = 0;
-    let payl_size;
-    let m_type;
+#[derive(Default)]
+pub struct Decoder(BytesMut);
 
-    loop {
-        match socket.try_read(&mut message_raw[preamble_read..PREAMBLE_SZ]) {
-            Ok(Some(0)) if preamble_read == 0 => return None,
-            Ok(Some(num_read)) => {
-                preamble_read += num_read;
-                if preamble_read == PREAMBLE_SZ {
-                    payl_size = u8_2_to_usize(&message_raw[..PREAMBLE_LEN_SZ]);
-                    m_type = message_raw[PREAMBLE_LEN_SZ];
-                    break;
+impl Decoder {
+    pub async fn read(
+        &mut self,
+        input: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<Option<Frame>> {
+        loop {
+            if self.0.len() >= HEADER {
+                let size = u16::from_be_bytes([self.0[0], self.0[1]]) as usize;
+                let valid = match self.0[2] {
+                    SUBSCRIBE | REMOVE => size <= 255,
+                    DEREGISTER => size == 0,
+                    NOTIFICATION => (1..=MAX_PAYLOAD).contains(&size),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                let end = HEADER + size;
+                if self.0.len() >= end {
+                    if self.0[2] == NOTIFICATION && self.0[3] as usize >= size {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    return Ok(Some(Frame(self.0.split_to(end).freeze())));
                 }
             }
-            _ => return None
-        };
-    }
-    let mut curr_index = 0;
-    //let mut retries = 0;
-    {
-        let mut payload = &mut message_raw[PREAMBLE_SZ..(payl_size + PREAMBLE_SZ)];
-        loop { //this loop might be bad for the event loop. might be able to abstract into a
-               //coroutine powered by mio
-            match socket.try_read(&mut payload[curr_index..]) {
-                Ok(Some(read)) => {
-                    curr_index += read;
-                    if curr_index == payl_size {
-                        break;
-                    } else { /*retries += 1; */}
-                }
-                _ => { /*retries += 1; */}
+            if self.0.capacity() == self.0.len() {
+                self.0.reserve(8192);
+            }
+            if input.read_buf(&mut self.0).await? == 0 {
+                return if self.0.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(ErrorKind::UnexpectedEof.into())
+                };
             }
         }
     }
-
-    return Some(RawMessage {
-        m_type: m_type,
-        length: payl_size + PREAMBLE_SZ,
-        bytes: message_raw,
-        raw_fd: socket.as_raw_fd(),
-        socket_addr: socket.peer_addr().unwrap()
-    })
-}
-
-//intended to be used as a client library. someday create an api lib
-//for now these are used for testing
-pub fn notify_message(topic: &[u8], content: &[u8]) -> Vec<u8> {
-    let mut vec = Vec::new();
-    let topic_len = [topic.len() as u8];
-    let sz = (content.len() + topic.len() + topic_len.len()) as u16;
-    let len:[u8; PREAMBLE_LEN_SZ] = unsafe {mem::transmute(sz.to_be())};
-
-    vec.extend(len.iter()
-               .chain([NOTIFICATION].iter())
-               .chain(topic_len.iter())
-               .chain(topic.iter())
-               .chain(content.iter())
-               );
-    vec
-}
-
-/// creates a byte representation of a subscribe message
-pub fn subscribe_message(topic: &[u8]) -> Vec<u8> {
-    let mut vec = Vec::new();
-    let sz = topic.len() as u16;
-    let len:[u8; PREAMBLE_LEN_SZ] = unsafe {mem::transmute(sz.to_be())};
-
-    vec.extend(len.iter()
-               .chain([SUBSCRIBE].iter())
-               .chain(topic.iter()));
-    vec
-}
-
-pub fn u8_4_to_u32 (bytes: &[u8]) -> usize {
-    (bytes[3] as usize
-        | ((bytes[2] as usize) << 8)
-        | ((bytes[1] as usize) << 16)
-        | ((bytes[0] as usize) << 24))
-}
-
-pub fn u8_2_to_usize (bytes: &[u8]) -> usize {
-    (bytes[1] as usize
-        | ((bytes[0] as usize) << 8))
 }
