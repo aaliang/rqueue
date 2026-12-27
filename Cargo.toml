@@ -13,3 +13,6 @@ clap = { version = "4", features = ["derive"] }
 [[bin]]
 name = "server"
 path = "src/main.rs"
+
+[dev-dependencies]
+stats_alloc = "0.1.10"

@@ -37,6 +37,23 @@ TCP frames consist of a two-byte big-endian unsigned payload length, a one-byte 
 
 Invalid types or lengths close the connection. The server sends no control replies. The Rust API has changed; compatibility targets the documented wire format, not the old crate API. Historical clients: [Go](https://github.com/aaliang/rqueue-go), [Python](https://github.com/aaliang/rqueue-python), [Node.js](https://github.com/aaliang/rqueue-nodejs).
 
+## Delivery latency and allocation profiling
+
+```sh
+cargo build --locked --release --bin server --example profile
+# Embedded broker: allocation counts over the delivery interval
+./target/release/examples/profile --size 2000 --count 200000
+# For timing, run ./target/release/server separately, then:
+./target/release/examples/profile --addr 127.0.0.1:6567 --count 1000000 --window 500
+./target/release/examples/profile --addr 127.0.0.1:6567 --count 1000000 --window 0
+```
+
+Use an isolated server. The driver verifies subscription readiness, then checks the header, topic and sequence of every delivery. The default window pauses the sending thread after each 500 messages until the receiving thread catches up; zero removes pacing. A disconnect fails the run rather than counting writes as deliveries. Use `--size 64` for small messages.
+
+Latency runs from just before the publisher writes to completion of the subscriber's frame read, including queueing. It does not include time paused between windows. Throughput includes those pauses. Compare multiple runs at identical settings. This is one publisher and one subscriber, not a fixed-rate latency test.
+
+Embedded allocation counts include the broker, Tokio, and driver in the same process. Frame and sample buffers are allocated before timing; startup/teardown activity can still contribute. Allocated bytes are cumulative, not peak memory. `--addr` keeps allocator instrumentation out of the broker and omits allocation results.
+
 ## Local throughput check
 
 With a fresh release server running, start `./target/release/sink`, wait for `Ready`, then run `./target/release/pusher` in another terminal. Run only one pair at a time.
