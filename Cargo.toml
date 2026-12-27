@@ -1,27 +1,15 @@
 [package]
 name = "rqueue"
-version = "0.1.0"
+version = "0.2.0"
+edition = "2024"
 authors = ["aliang <aliang2344@gmail.com>"]
+default-run = "server"
 
 [dependencies]
-mio = "0.5"
-getopts = "0.2"
-net2 = "*"
-time = "*"
-
+bytes = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+clap = { version = "4", features = ["derive"] }
 
 [[bin]]
 name = "server"
 path = "src/main.rs"
-
-[[bin]]
-name = "client"
-path = "src/client/main.rs"
-
-[[bin]]
-name = "pusher"
-path = "src/client/pusher.rs"
-
-[[bin]]
-name = "sink"
-path = "src/client/sink_benchmark.rs"
